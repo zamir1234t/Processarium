@@ -34,6 +34,7 @@
             miOpenLocation = new ToolStripMenuItem();
             miKillProcess = new ToolStripMenuItem();
             miProperties = new ToolStripMenuItem();
+            bbbb = new Button();
             ((System.ComponentModel.ISupportInitialize)processGrid).BeginInit();
             processContextMenu.SuspendLayout();
             SuspendLayout();
@@ -42,7 +43,7 @@
             // 
             processGrid.AllowUserToOrderColumns = true;
             processGrid.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            processGrid.BackgroundColor = SystemColors.ButtonFace;
+            processGrid.BackgroundColor = SystemColors.Control;
             processGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
             processGrid.Location = new Point(1, 50);
             processGrid.Name = "processGrid";
@@ -78,11 +79,22 @@
             miProperties.Text = "Свойства";
             miProperties.Click += miProperties_Click;
             // 
+            // bbbb
+            // 
+            bbbb.Location = new Point(1, 1);
+            bbbb.Name = "bbbb";
+            bbbb.Size = new Size(63, 23);
+            bbbb.TabIndex = 1;
+            bbbb.Text = "over";
+            bbbb.UseVisualStyleBackColor = true;
+            bbbb.Click += bbbb_Click;
+            // 
             // Processarium
             // 
             AutoScaleDimensions = new SizeF(7F, 15F);
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(800, 450);
+            Controls.Add(bbbb);
             Controls.Add(processGrid);
             Name = "Processarium";
             StartPosition = FormStartPosition.Manual;
@@ -99,5 +111,6 @@
         private ToolStripMenuItem miOpenLocation;
         private ToolStripMenuItem miKillProcess;
         private ToolStripMenuItem miProperties;
+        private Button bbbb;
     }
 }
