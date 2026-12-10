@@ -67,6 +67,9 @@ namespace Processarium
 
         private Font boldFont = null!;
 
+        // для всплывающей формы с графиком процесса, чтобы не создавать каждый раз новую
+        private ProcessOver? _processOverForm;
+
         [StructLayout(LayoutKind.Sequential)]
         private struct IoCounters
         {
@@ -87,6 +90,81 @@ namespace Processarium
             public IntPtr Reserved2_1;
             public IntPtr UniqueProcessId;
             public IntPtr InheritedFromUniqueProcessId;
+        }
+        // реальный размер структуры PROCESS_BASIC_INFORMATION = 48 байт на x64, 24 байта на x86 в общем говоря память реальный его обьем 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UNICODE_STRING
+        {
+            public ushort Length;
+            public ushort MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_PROCESS_INFORMATION
+        {
+            public uint NextEntryOffset;
+            public uint NumberOfThreads;
+            public long WorkingSetPrivateSize;   
+            public uint HardFaultCount;
+            public uint NumberOfThreadsHighWatermark;
+            public ulong CycleTime;
+            public long CreateTime;
+            public long UserTime;
+            public long KernelTime;
+            public UNICODE_STRING ImageName;
+            public int BasePriority;
+            public IntPtr UniqueProcessId;
+            public IntPtr InheritedFromUniqueProcessId;
+            public uint HandleCount;
+            public uint SessionId;
+            public IntPtr UniqueProcessKey;
+            public IntPtr PeakVirtualSize;
+            public IntPtr VirtualSize;
+            public uint PageFaultCount;
+            public IntPtr PeakWorkingSetSize;
+            public IntPtr WorkingSetSize;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQuerySystemInformation(
+            int infoClass, IntPtr buffer, uint length, out uint returnLength);
+
+        // pid -> частный рабочий набор в байтах
+        private static Dictionary<int, long> ReadPrivateWorkingSets()
+        {
+            var result = new Dictionary<int, long>();
+            uint size = 1024 * 1024;
+            IntPtr buffer = IntPtr.Zero;
+            int status;
+            while (true)
+            {
+                buffer = Marshal.AllocHGlobal((int)size);
+                status = NtQuerySystemInformation(5, buffer, size, out _);
+                if (status == unchecked((int)0xC0000004))
+                {
+                    Marshal.FreeHGlobal(buffer);
+                    buffer = IntPtr.Zero;
+                    size *= 2;
+                    continue;
+                }
+                break;
+            }
+            if (status != 0)
+            {
+                if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+                return result;
+            }
+            IntPtr cur = buffer;
+            while (true)
+            {
+                var spi = Marshal.PtrToStructure<SYSTEM_PROCESS_INFORMATION>(cur);
+                result[spi.UniqueProcessId.ToInt32()] = spi.WorkingSetPrivateSize;
+                if (spi.NextEntryOffset == 0) break;
+                cur = IntPtr.Add(cur, (int)spi.NextEntryOffset);
+            }
+            Marshal.FreeHGlobal(buffer);
+            return result;
         }
 
         // сколько всего и сколько свободно ОЗУ на машине
@@ -544,6 +622,8 @@ namespace Processarium
             DateTime now = DateTime.UtcNow;
             double intervalMs = previousSampleTime == DateTime.MinValue
                 ? 0 : (now - previousSampleTime).TotalMilliseconds;
+            // это время замера, чтобы на следующем тике знать интервал
+            var privateWs = ReadPrivateWorkingSets();
             // GPU читаем один раз на тик для всех процессов сразу
             var (gpuByPid, gpuTotal) = ReadGpuUsage();
 
@@ -655,7 +735,7 @@ namespace Processarium
                     // память: мгновенное значение, дельта не нужна
                     try
                     {
-                        memoryBytes = process.WorkingSet64;
+                        memoryBytes = privateWs.TryGetValue(pid, out var pw) ? pw : 0;
                     }
                     catch { }
 
@@ -1187,10 +1267,23 @@ namespace Processarium
             }
         }
 
-        private void bbbb_Click(object sender, EventArgs e)
+        private void button1_Click_1(object sender, EventArgs e)
         {
-            Form over = new ProcessOver();
-            over.Show();
+            if(_processOverForm == null || _processOverForm.IsDisposed)
+            {
+                _processOverForm = new ProcessOver();
+                _processOverForm.FormClosed += (s, args) => { _processOverForm = null; };
+                _processOverForm.Show();
+            }
+            else
+            {
+                if(_processOverForm.WindowState == FormWindowState.Maximized)
+                {
+                    _processOverForm.WindowState = FormWindowState.Normal;
+                    _processOverForm.Activate();
+                    _processOverForm.BringToFront();
+                }
+            }
         }
     }
 }
