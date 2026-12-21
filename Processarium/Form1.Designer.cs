@@ -80,15 +80,14 @@
             processGrid.Dock = DockStyle.Fill;
             processGrid.EnableHeadersVisualStyles = false;
             processGrid.GridColor = Color.FromArgb(229, 231, 235);
-            processGrid.Location = new Point(0, 42);
+            processGrid.Location = new Point(0, 45);
             processGrid.MultiSelect = false;
             processGrid.Name = "processGrid";
             processGrid.RowHeadersVisible = false;
             processGrid.RowHeadersWidthSizeMode = DataGridViewRowHeadersWidthSizeMode.DisableResizing;
             processGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-            processGrid.Size = new Size(773, 377);
+            processGrid.Size = new Size(773, 374);
             processGrid.TabIndex = 0;
-            processGrid.CellContentClick += dataGridView1_CellContentClick;
             // 
             // processContextMenu
             // 
@@ -130,7 +129,7 @@
             topPanel.Location = new Point(0, 0);
             topPanel.Name = "topPanel";
             topPanel.Padding = new Padding(12, 0, 12, 0);
-            topPanel.Size = new Size(773, 42);
+            topPanel.Size = new Size(773, 45);
             topPanel.TabIndex = 2;
             // 
             // button1

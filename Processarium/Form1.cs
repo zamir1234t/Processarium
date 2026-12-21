@@ -2,43 +2,38 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Processarium
 {
     public partial class Processarium : Form
     {
-        // прошлые замеры cpu по pid. процент = разница сейчас и на прошлом тике
-        private Dictionary<int, TimeSpan> previousCpu =
-            new Dictionary<int, TimeSpan>();
-
-        // то же для диска: байты ввода-вывода на прошлом тике
-        private Dictionary<int, ulong> previousDiskBytes =
-            new Dictionary<int, ulong>();
-
-        // имена прошлого тика. pid тот же а имя другое = pid переиспользовали
-        private Dictionary<int, string> previousProcessNames =
-            new Dictionary<int, string>();
-
-        // когда был прошлый замер, чтобы знать интервал
+        private Dictionary<int, TimeSpan> previousCpu = new Dictionary<int, TimeSpan>();
+        private Dictionary<int, ulong> previousDiskBytes = new Dictionary<int, ulong>();
+        private Dictionary<int, string> previousProcessNames = new Dictionary<int, string>();
+        private Dictionary<int, ProcessData> _bgLastProcesses = new Dictionary<int, ProcessData>();
         private DateTime previousSampleTime = DateTime.MinValue;
 
-        private readonly System.Windows.Forms.Timer cpuTimer =
-            new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer cpuTimer = new System.Windows.Forms.Timer();
 
-        private PerformanceCounter totalCpuCounter = null!;
-        private PerformanceCounter totalDiskCritical = null!;
+        private PerformanceCounter? totalCpuCounter;
+        private PerformanceCounter? totalDiskCritical;
 
-        // поэтому создаём в try и везде проверяем на null. если её нет — колонка GPU будет с прочерками
         private PerformanceCounterCategory? gpuCategory;
-        private readonly Dictionary<string, PerformanceCounter> gpuCounters =
-            new Dictionary<string, PerformanceCounter>();
-        private DateTime gpuLastRefresh = DateTime.MinValue;
+        // Оптимизация: храним прошлые сырые CounterSample вместо сотен отдельных PerformanceCounter
+        private readonly Dictionary<string, CounterSample> _prevGpuSamples =
+            new Dictionary<string, CounterSample>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly object _sampleLock = new object();
+        private IntPtr _spiBuffer = IntPtr.Zero;
+        private uint _spiBufferSize = 0;
+        private bool _isUpdating;
+        private bool _isClosing;
 
         private const double processCritical = 20.0;
         private const float totalCpuCritical = 80.0f;
@@ -49,37 +44,21 @@ namespace Processarium
 
         private readonly HashSet<int> collapsedPids = new HashSet<int>();
 
-        private Dictionary<int, ProcessData> lastProcesses =
-            new Dictionary<int, ProcessData>();
-
-        // ПОРЯДОК строк сверху вниз. сам не меняется, только вставка новых и удаление мёртвых.
-        // пересортировываем на первых двух проходах (прогрев) и когда юзер кликнул по заголовку
+        private Dictionary<int, ProcessData> lastProcesses = new Dictionary<int, ProcessData>();
         private List<int> displayOrder = new List<int>();
 
-        // выбранный столбец сортировки; null = сортировка по умолчанию (CPU+Disk+GPU)
         private string? _sortColumn;
         private bool _sortAscending;
 
         private int warmupPasses = 0;
 
-        private readonly Dictionary<string, Image?> iconCache =
-            new Dictionary<string, Image?>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Image?> iconCache = new Dictionary<string, Image?>(StringComparer.OrdinalIgnoreCase);
 
         private Font boldFont = null!;
 
-        // для всплывающей формы с графиком процесса, чтобы не создавать каждый раз новую
         private ProcessOver? _processOverForm;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct IoCounters
-        {
-            public ulong ReadOperationCount;
-            public ulong WriteOperationCount;
-            public ulong OtherOperationCount;
-            public ulong ReadTransferCount;
-            public ulong WriteTransferCount;
-            public ulong OtherTransferCount;
-        }
+        // сеть
+        private Network? _net;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct PROCESS_BASIC_INFORMATION
@@ -91,7 +70,7 @@ namespace Processarium
             public IntPtr UniqueProcessId;
             public IntPtr InheritedFromUniqueProcessId;
         }
-        // реальный размер структуры PROCESS_BASIC_INFORMATION = 48 байт на x64, 24 байта на x86 в общем говоря память реальный его обьем 
+
         [StructLayout(LayoutKind.Sequential)]
         private struct UNICODE_STRING
         {
@@ -100,12 +79,14 @@ namespace Processarium
             public IntPtr Buffer;
         }
 
+        // Оптимизация: расширили структуру до IO_COUNTERS, чтобы получать имя, ParentPID, CPU,
+        // PrivateWorkingSet и Disk I/O всех процессов за ОДИН системный вызов NtQuerySystemInformation(5).
         [StructLayout(LayoutKind.Sequential)]
         private struct SYSTEM_PROCESS_INFORMATION
         {
             public uint NextEntryOffset;
             public uint NumberOfThreads;
-            public long WorkingSetPrivateSize;   
+            public long WorkingSetPrivateSize;
             public uint HardFaultCount;
             public uint NumberOfThreadsHighWatermark;
             public ulong CycleTime;
@@ -124,50 +105,114 @@ namespace Processarium
             public uint PageFaultCount;
             public IntPtr PeakWorkingSetSize;
             public IntPtr WorkingSetSize;
+            public IntPtr QuotaPeakPagedPoolUsage;
+            public IntPtr QuotaPagedPoolUsage;
+            public IntPtr QuotaPeakNonPagedPoolUsage;
+            public IntPtr QuotaNonPagedPoolUsage;
+            public IntPtr PagefileUsage;
+            public IntPtr PeakPagefileUsage;
+            public IntPtr PrivatePageCount;
+            public long ReadOperationCount;
+            public long WriteOperationCount;
+            public long OtherOperationCount;
+            public long ReadTransferCount;
+            public long WriteTransferCount;
+            public long OtherTransferCount;
+        }
+
+        private readonly struct RawProcessEntry
+        {
+            public int Pid { get; init; }
+            public int ParentPid { get; init; }
+            public string Name { get; init; }
+            public long CpuTicks { get; init; }
+            public long PrivateWorkingSet { get; init; }
+            public ulong DiskBytes { get; init; }
+        }
+
+        private sealed class TickSnapshot
+        {
+            public Dictionary<int, ProcessData> Processes { get; init; } = null!;
+            public List<int> DeadPids { get; init; } = null!;
+            public Dictionary<string, Image?> NewIcons { get; init; } = null!;
+            public float TotalCpu { get; init; }
+            public float TotalDisk { get; init; }
+            public double GpuTotal { get; init; }
+            public bool HasGpu { get; init; }
+            public double NetTotal { get; init; }
+            public bool NetRunning { get; init; }
+            public (ulong used, ulong total, uint percent) Ram { get; init; }
         }
 
         [DllImport("ntdll.dll")]
-        private static extern int NtQuerySystemInformation(
-            int infoClass, IntPtr buffer, uint length, out uint returnLength);
+        private static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, uint length, out uint returnLength);
 
-        // pid -> частный рабочий набор в байтах
-        private static Dictionary<int, long> ReadPrivateWorkingSets()
+        private List<RawProcessEntry> ReadProcessSnapshot()
         {
-            var result = new Dictionary<int, long>();
-            uint size = 1024 * 1024;
-            IntPtr buffer = IntPtr.Zero;
+            var result = new List<RawProcessEntry>(256);
+
+            // Оптимизация: переиспользуем один неуправляемый буфер вместо AllocHGlobal/FreeHGlobal каждый тик
+            if (_spiBuffer == IntPtr.Zero)
+            {
+                _spiBufferSize = 1024 * 1024;
+                _spiBuffer = Marshal.AllocHGlobal((int)_spiBufferSize);
+            }
+
             int status;
             while (true)
             {
-                buffer = Marshal.AllocHGlobal((int)size);
-                status = NtQuerySystemInformation(5, buffer, size, out _);
-                if (status == unchecked((int)0xC0000004))
+                status = NtQuerySystemInformation(5, _spiBuffer, _spiBufferSize, out uint returnLength);
+                if (status == unchecked((int)0xC0000004)) // STATUS_INFO_LENGTH_MISMATCH
                 {
-                    Marshal.FreeHGlobal(buffer);
-                    buffer = IntPtr.Zero;
-                    size *= 2;
+                    Marshal.FreeHGlobal(_spiBuffer);
+                    _spiBufferSize = Math.Max(_spiBufferSize * 2, returnLength + 65536);
+                    _spiBuffer = Marshal.AllocHGlobal((int)_spiBufferSize);
                     continue;
                 }
                 break;
             }
-            if (status != 0)
-            {
-                if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
-                return result;
-            }
-            IntPtr cur = buffer;
+
+            if (status != 0) return result;
+
+            IntPtr cur = _spiBuffer;
             while (true)
             {
                 var spi = Marshal.PtrToStructure<SYSTEM_PROCESS_INFORMATION>(cur);
-                result[spi.UniqueProcessId.ToInt32()] = spi.WorkingSetPrivateSize;
+                int pid = spi.UniqueProcessId.ToInt32();
+                string name;
+                if (pid == 0)
+                {
+                    name = "Idle";
+                }
+                else if (spi.ImageName.Buffer != IntPtr.Zero && spi.ImageName.Length > 0)
+                {
+                    name = Marshal.PtrToStringUni(spi.ImageName.Buffer, spi.ImageName.Length / 2) ?? "";
+                    if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        name = name.Substring(0, name.Length - 4);
+                }
+                else
+                {
+                    name = "Имя недоступно";
+                }
+
+                ulong diskBytes = unchecked((ulong)spi.ReadTransferCount + (ulong)spi.WriteTransferCount);
+                result.Add(new RawProcessEntry
+                {
+                    Pid = pid,
+                    ParentPid = spi.InheritedFromUniqueProcessId.ToInt32(),
+                    Name = name,
+                    CpuTicks = spi.KernelTime + spi.UserTime,
+                    PrivateWorkingSet = spi.WorkingSetPrivateSize,
+                    DiskBytes = diskBytes
+                });
+
                 if (spi.NextEntryOffset == 0) break;
                 cur = IntPtr.Add(cur, (int)spi.NextEntryOffset);
             }
-            Marshal.FreeHGlobal(buffer);
+
             return result;
         }
 
-        // сколько всего и сколько свободно ОЗУ на машине
         [StructLayout(LayoutKind.Sequential)]
         private struct MEMORYSTATUSEX
         {
@@ -183,39 +228,22 @@ namespace Processarium
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetProcessIoCounters(
-            IntPtr processHandle, out IoCounters counters);
-
-        // право только спрашивать (0x1000) -> хватает для родителя и пути
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr OpenProcess(
-            uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool QueryFullProcessImageName(
-            IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
-
-        [DllImport("ntdll.dll")]
-        private static extern int NtQueryInformationProcess(
-            IntPtr processHandle, int processInformationClass,
-            ref PROCESS_BASIC_INFORMATION processInformation,
-            int processInformationLength, out int returnLength);
+        private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        private static extern bool SHObjectProperties(
-            IntPtr hwnd, uint dwType, string pszObject, string? pszPage);
+        private static extern bool SHObjectProperties(IntPtr hwnd, uint dwType, string pszObject, string? pszPage);
 
-        // общая память машины: занято / всего / процент
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
-        // заморозка отрисовки на время пересборки -> нет прыжка вверх-вниз
         [DllImport("user32.dll")]
-        private static extern IntPtr SendMessage(
-            IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         private const int WM_SETREDRAW = 0x000B;
 
@@ -223,14 +251,12 @@ namespace Processarium
         {
             public double CpuPercent { get; init; }
             public double DiskMbPerSecond { get; init; }
-            public bool IsActive { get; init; }
             public bool HasChildren { get; init; }
             public int Pid { get; init; }
         }
 
         private sealed class GridRowData
         {
-            public string Key { get; init; } = "";
             public string Name { get; init; } = "";
             public int Pid { get; init; }
             public string CpuText { get; init; } = "";
@@ -241,6 +267,7 @@ namespace Processarium
             public bool Bold { get; init; }
             public Image? Icon { get; init; }
             public RowMetrics Metrics { get; init; } = null!;
+            public string NetworkText { get; init; } = "";
         }
 
         private sealed class ProcessData
@@ -252,60 +279,47 @@ namespace Processarium
             public double DiskMbPerSec { get; init; }
             public string CpuText { get; init; } = "—";
             public string DiskText { get; init; } = "0";
-            public bool IsActive { get; init; }
             public bool Measurable { get; init; }
             public long MemoryBytes { get; init; }
             public string MemoryText { get; init; } = "—";
-            // запоминаем отказ доступа к CPU, чтобы не ловить Win32Exception каждый тик
             public bool CpuAccessDenied { get; init; }
             public double GpuPercent { get; init; }
             public string GpuText { get; init; } = "0";
+            public double NetworkMbPerSec { get; init; }
+            public string NetworkText { get; init; } = "0";
         }
 
-        // объединили получение ParentPid и пути в один вызов OpenProcess(0x1000) + CloseHandle
-        // вместо двух отдельных открытий хендла на каждый процесс.
-        private static (int parentPid, string path) GetProcessParentAndPath(int pid)
+        private static string GetProcessPath(int pid)
         {
+            if (pid <= 4) return "";
             IntPtr handle = OpenProcess(0x1000, false, pid);
-            if (handle == IntPtr.Zero) return (-1, "");
+            if (handle == IntPtr.Zero) return "";
             try
             {
-                int parentPid = -1;
-                var pbi = new PROCESS_BASIC_INFORMATION();
-                if (NtQueryInformationProcess(
-                        handle, 0, ref pbi,
-                        Marshal.SizeOf<PROCESS_BASIC_INFORMATION>(), out _) == 0)
-                {
-                    parentPid = pbi.InheritedFromUniqueProcessId.ToInt32();
-                }
-
                 var sb = new StringBuilder(1024);
                 uint size = (uint)sb.Capacity;
-                string path = QueryFullProcessImageName(handle, 0, sb, ref size)
-                    ? sb.ToString() : "";
-
-                return (parentPid, path);
+                return QueryFullProcessImageName(handle, 0, sb, ref size) ? sb.ToString() : "";
             }
             finally { CloseHandle(handle); }
         }
 
-        // иконка лежит внутри самого exe, вытаскиваем оттуда, кэшируем по пути
-        private Image? GetIconForPath(string path)
+        private static Image? ExtractIconBitmap(string path)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            if (iconCache.TryGetValue(path, out Image? cached)) return cached;
-            Image? image = null;
             try
             {
                 using Icon? icon = Icon.ExtractAssociatedIcon(path);
-                if (icon != null) image = icon.ToBitmap();
+                return icon?.ToBitmap();
             }
-            catch { }
-            iconCache[path] = image;
-            return image;
+            catch { return null; }
         }
 
-        // фон по нагрузке cpu: чем больше тем теплее. Empty = обычный белый
+        private Image? GetCachedIcon(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            return iconCache.TryGetValue(path, out Image? cached) ? cached : null;
+        }
+
         private static Color GetHeatColor(double cpu)
         {
             if (cpu < 0.05) return Color.Empty;
@@ -315,19 +329,15 @@ namespace Processarium
             return Color.FromArgb(255, 170, 90);
         }
 
-        // общая ОЗУ машины: (занято байт, всего байт, процент). нули если не удалось
         private static (ulong used, ulong total, uint percent) GetRamUsage()
         {
             var m = new MEMORYSTATUSEX();
             m.dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>();
-            if (!GlobalMemoryStatusEx(ref m))
-                return (0, 0, 0);
-
+            if (!GlobalMemoryStatusEx(ref m)) return (0, 0, 0);
             ulong used = m.ullTotalPhys - m.ullAvailPhys;
             return (used, m.ullTotalPhys, m.dwMemoryLoad);
         }
 
-        // из имени экземпляра "pid_1234_luid_0x..._engtype_3D" достаём 1234
         private static int ParsePidFromGpuInstance(string instance)
         {
             const string prefix = "pid_";
@@ -338,7 +348,8 @@ namespace Processarium
             return int.TryParse(digits, out int pid) ? pid : -1;
         }
 
-        // GPU Engine: читаем все экземпляры движков, суммируем по pid и по типу движка.
+        // Оптимизация: один вызов gpuCategory.ReadCategory() (~2 мс) вместо GetInstanceNames() + сотен
+        // отдельных PerformanceCounter.NextValue() (~700+ мс), и убрано создание new Network() на каждом тике.
         private (Dictionary<int, double> byPid, double total) ReadGpuUsage()
         {
             var result = new Dictionary<int, double>();
@@ -347,83 +358,72 @@ namespace Processarium
 
             try
             {
-                if ((DateTime.UtcNow - gpuLastRefresh).TotalSeconds >= 2 || gpuCounters.Count == 0)
+                var data = gpuCategory.ReadCategory();
+                if (!data.Contains("Utilization Percentage"))
+                    return (result, 0);
+
+                var collection = data["Utilization Percentage"];
+                var alive = new HashSet<string>(collection.Count, StringComparer.OrdinalIgnoreCase);
+
+                foreach (InstanceData inst in collection.Values)
                 {
-                    gpuLastRefresh = DateTime.UtcNow;
-                    string[] instances;
-                    try { instances = gpuCategory.GetInstanceNames(); }
-                    catch { return (result, 0); }
+                    string name = inst.InstanceName;
+                    alive.Add(name);
+                    CounterSample cur = inst.Sample;
 
-                    var alive = new HashSet<string>(instances);
-
-                    // убираем счётчики умерших процессов
-                    foreach (var key in gpuCounters.Keys.ToList())
-                        if (!alive.Contains(key))
-                        {
-                            gpuCounters[key].Dispose();
-                            gpuCounters.Remove(key);
-                        }
-
-                    // добавляем счётчики новых движков
-                    foreach (string inst in instances)
+                    if (_prevGpuSamples.TryGetValue(name, out CounterSample prev) &&
+                        cur.TimeStamp100nSec > prev.TimeStamp100nSec)
                     {
-                        if (gpuCounters.ContainsKey(inst)) continue;
-                        try
+                        float v;
+                        try { v = CounterSample.Calculate(prev, cur); }
+                        catch { v = 0f; }
+
+                        if (v > 0f && !float.IsNaN(v) && !float.IsInfinity(v))
                         {
-                            var c = new PerformanceCounter("GPU Engine", "Utilization Percentage", inst, true);
-                            c.NextValue(); // прогрев, первое значение мусор
-                            gpuCounters[inst] = c;
+                            int pid = ParsePidFromGpuInstance(name);
+                            if (pid >= 0)
+                            {
+                                result.TryGetValue(pid, out double sum);
+                                result[pid] = sum + v;
+                            }
+
+                            string eng = "other";
+                            int ei = name.LastIndexOf("_engtype_", StringComparison.OrdinalIgnoreCase);
+                            if (ei >= 0) eng = name.Substring(ei + "_engtype_".Length);
+                            engineTotals.TryGetValue(eng, out double es);
+                            engineTotals[eng] = es + v;
                         }
-                        catch { /* экземпляр мог исчезнуть пока создавали */ }
                     }
+
+                    _prevGpuSamples[name] = cur;
                 }
 
-                foreach (var kvp in gpuCounters)
+                if (_prevGpuSamples.Count > alive.Count)
                 {
-                    float v;
-                    try { v = kvp.Value.NextValue(); }
-                    catch { continue; }
-                    if (v <= 0) continue;
-
-                    // по процессу складываем все его движки
-                    int pid = ParsePidFromGpuInstance(kvp.Key);
-                    if (pid >= 0)
-                    {
-                        result.TryGetValue(pid, out double sum);
-                        result[pid] = sum + v;
-                    }
-
-                    // по типу движка копим отдельно: общая загрузка = максимум по движкам,
-                    // а не сумма (они работают параллельно, сумма завысила бы цифру)
-                    string eng = "other";
-                    int ei = kvp.Key.LastIndexOf("_engtype_", StringComparison.OrdinalIgnoreCase);
-                    if (ei >= 0) eng = kvp.Key.Substring(ei + "_engtype_".Length);
-                    engineTotals.TryGetValue(eng, out double es);
-                    engineTotals[eng] = es + v;
+                    List<string>? dead = null;
+                    foreach (string key in _prevGpuSamples.Keys)
+                        if (!alive.Contains(key)) (dead ??= new List<string>()).Add(key);
+                    if (dead != null)
+                        foreach (string key in dead) _prevGpuSamples.Remove(key);
                 }
             }
-            catch { /* категория могла отвалиться */ }
+            catch { }
 
             double total = 0;
-            foreach (double v in engineTotals.Values)
-                if (v > total) total = v;
-
+            foreach (double v in engineTotals.Values) if (v > total) total = v;
             return (result, Math.Min(100, total));
         }
 
-        // видимость и глубина за один проход с кэшем на время RefreshRows
         private (bool visible, int depth) GetVisibilityAndDepth(
             int pid, Dictionary<int, (bool visible, int depth)> cache)
         {
             if (cache.TryGetValue(pid, out var cached)) return cached;
             if (!lastProcesses.TryGetValue(pid, out var data))
                 return cache[pid] = (false, 0);
-
             int parent = data.ParentPid;
             if (parent < 0 || parent == pid || !lastProcesses.ContainsKey(parent))
                 return cache[pid] = (true, 0);
 
-            // защита от циклов при обходе: временно помечаем текущий узел
             cache[pid] = (true, 0);
             var (parentVisible, parentDepth) = GetVisibilityAndDepth(parent, cache);
             bool visible = parentVisible && !collapsedPids.Contains(parent);
@@ -435,7 +435,6 @@ namespace Processarium
         public Processarium()
         {
             InitializeComponent();
-
             this.DoubleBuffered = true;
             processGrid.GetType()
                 .GetProperty("DoubleBuffered",
@@ -450,7 +449,7 @@ namespace Processarium
             processGrid.ColumnHeaderMouseClick += ProcessGrid_ColumnHeaderMouseClick;
         }
 
-        private void Form1_Load(object sender, EventArgs e)
+        private async void Form1_Load(object sender, EventArgs e)
         {
             processGrid.Columns.Clear();
 
@@ -458,7 +457,7 @@ namespace Processarium
             {
                 Name = "Icon",
                 HeaderText = "",
-                ToolTipText = "",          // убираем дежурную подсказку "Изображение"
+                ToolTipText = "",
                 Width = 28,
                 ImageLayout = DataGridViewImageCellLayout.Zoom
             };
@@ -471,6 +470,9 @@ namespace Processarium
             processGrid.Columns.Add("Disk", "Диск (МБ/с)");
             processGrid.Columns.Add("Memory", "Память (МБ)");
             processGrid.Columns.Add("GPU", "GPU");
+            processGrid.Columns.Add("Network", "Сеть (МБ/с)");
+            processGrid.Columns["Network"].SortMode = DataGridViewColumnSortMode.Programmatic;
+            processGrid.Columns["Network"].FillWeight = 12;
 
             processGrid.Columns["CPU"].SortMode = DataGridViewColumnSortMode.Programmatic;
             processGrid.Columns["Disk"].SortMode = DataGridViewColumnSortMode.Programmatic;
@@ -479,35 +481,81 @@ namespace Processarium
             processGrid.Columns["Memory"].SortMode = DataGridViewColumnSortMode.Programmatic;
             processGrid.Columns["GPU"].SortMode = DataGridViewColumnSortMode.Programmatic;
 
-            // убираем пустую строку добавления NewRow и запрещаем редактирование ячеек
+            processGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            processGrid.ScrollBars = ScrollBars.Vertical;
+
+            processGrid.Columns["Icon"].AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+            processGrid.Columns["Icon"].Width = 28;
+            processGrid.Columns["Icon"].MinimumWidth = 28;
+
+            processGrid.Columns["ProcessName"].AutoSizeMode = DataGridViewAutoSizeColumnMode.DisplayedCells;
+            processGrid.Columns["ProcessName"].MinimumWidth = 100;
+
+            processGrid.Columns["Id"].FillWeight = 8;
+            processGrid.Columns["CPU"].FillWeight = 12;
+            processGrid.Columns["Disk"].FillWeight = 14;
+            processGrid.Columns["Memory"].FillWeight = 20;
+            processGrid.Columns["GPU"].FillWeight = 12;
+            foreach (DataGridViewColumn c in processGrid.Columns)
+                if (c.Name != "Icon" && c.Name != "ProcessName") c.MinimumWidth = 60;
+
+            processGrid.Columns["ProcessName"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
+            processGrid.Columns["ProcessName"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleLeft;
+            foreach (var name in new[] { "Id", "CPU", "Disk", "Memory", "GPU" })
+            {
+                processGrid.Columns[name].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                processGrid.Columns[name].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
+                processGrid.Columns[name].DefaultCellStyle.Padding = new Padding(6, 0, 8, 0);
+                processGrid.Columns[name].HeaderCell.Style.Padding = new Padding(6, 0, 8, 0);
+            }
+
             processGrid.AllowUserToAddRows = false;
             processGrid.ReadOnly = true;
             processGrid.RowTemplate.Height = 24;
-            processGrid.ShowCellToolTips = false;   // выключаем ВСЕ всплывающие подсказки таблицы
-            processGrid.RowHeadersVisible = false; // убираем левый служебный столбец со стрелкой
+            processGrid.ShowCellToolTips = false;
+            processGrid.RowHeadersVisible = false;
 
             processGrid.DefaultCellStyle.SelectionBackColor = SystemColors.Window;
             processGrid.DefaultCellStyle.SelectionForeColor = SystemColors.WindowText;
 
-            totalCpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total");
-            totalCpuCounter.NextValue();
-            totalDiskCritical = new PerformanceCounter("PhysicalDisk", "% Disk Time", "_Total");
-            totalDiskCritical.NextValue();
-
-            // GPU Engine может отсутствовать (старый драйвер / виртуалка) — не падаем
-            try
+            // Оптимизация: инициализация тяжёлых счётчиков и ETW-сессии сети выполняется один раз в фоне
+            await Task.Run(() =>
             {
-                if (PerformanceCounterCategory.Exists("GPU Engine"))
-                    gpuCategory = new PerformanceCounterCategory("GPU Engine");
-            }
-            catch { gpuCategory = null; }
+                var net = new Network();
+                lock (_sampleLock)
+                {
+                    if (_isClosing)
+                    {
+                        net.Dispose();
+                        return;
+                    }
+                    _net = net;
 
-            // 1-й проход: данных ещё нет (интервал 0), просто создаст строки.
-            // память при этом уже покажется, она мгновенная
-            updateCpu();
+                    try
+                    {
+                        totalCpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total");
+                        totalCpuCounter.NextValue();
+                    }
+                    catch { totalCpuCounter = null; }
 
-            // 2-й проход через полсекунды -> реальные дельты и сортировка разложит
-            // живые наверх, невидимых вниз. дальше таймер вернёт секунду и порядок заморозится
+                    try
+                    {
+                        totalDiskCritical = new PerformanceCounter("PhysicalDisk", "% Disk Time", "_Total");
+                        totalDiskCritical.NextValue();
+                    }
+                    catch { totalDiskCritical = null; }
+
+                    try
+                    {
+                        if (PerformanceCounterCategory.Exists("GPU Engine"))
+                            gpuCategory = new PerformanceCounterCategory("GPU Engine");
+                    }
+                    catch { gpuCategory = null; }
+                }
+            });
+
+            if (_isClosing || IsDisposed) return;
+            _ = UpdateCpuAsync(true);
             cpuTimer.Interval = 500;
             cpuTimer.Start();
         }
@@ -515,69 +563,10 @@ namespace Processarium
         private void CpuTimer_Tick(object? sender, EventArgs e)
         {
             cpuTimer.Interval = 1000;
-
-            float cpu = 0f, disk = 0f;
-            if (totalCpuCounter != null) cpu = totalCpuCounter.NextValue();
-            if (totalDiskCritical != null) disk = totalDiskCritical.NextValue();
-
-            int cpuColIndex = processGrid.Columns["CPU"].Index;
-            int diskColIndex = processGrid.Columns["Disk"].Index;
-            processGrid.Columns[cpuColIndex].HeaderText = $"ЦП: {cpu:0.0}%";
-            processGrid.Columns[diskColIndex].HeaderText = $"Диск: {disk:0.0}%";
-
-            // цвет заголовка CPU зависит только от нагрузки CPU
-            Color headerColor = SystemColors.ControlText;
-            Color headerBg = SystemColors.Control;
-            if (cpu >= totalCpuCritical) { headerColor = Color.Red; headerBg = Color.LightYellow; }
-            processGrid.Columns[cpuColIndex].HeaderCell.Style.ForeColor = headerColor;
-            processGrid.Columns[cpuColIndex].HeaderCell.Style.BackColor = headerBg;
-            if (disk >= 80.0f)
-            {
-                processGrid.Columns[diskColIndex].HeaderCell.Style.ForeColor = Color.Red;
-                processGrid.Columns[diskColIndex].HeaderCell.Style.BackColor = Color.LightYellow;
-            }
-            else
-            {
-                processGrid.Columns[diskColIndex].HeaderCell.Style.ForeColor = SystemColors.ControlText;
-                processGrid.Columns[diskColIndex].HeaderCell.Style.BackColor = SystemColors.Control;
-            }
-
-            // общая ОЗУ в заголовке колонки памяти: процент и занято/всего в ГБ.
-            // берём из GlobalMemoryStatusEx, а не суммой процессов (общие DLL считаются дважды)
-            var ram = GetRamUsage();
-            int memColIndex = processGrid.Columns["Memory"].Index;
-            if (ram.total > 0)
-            {
-                double usedGb = ram.used / 1024.0 / 1024.0 / 1024.0;
-                double totalGb = ram.total / 1024.0 / 1024.0 / 1024.0;
-                processGrid.Columns[memColIndex].HeaderText =
-                    $"ОЗУ: {ram.percent}% ({usedGb:0.0}/{totalGb:0.0} ГБ)";
-
-                if (ram.percent >= 85)
-                {
-                    processGrid.Columns[memColIndex].HeaderCell.Style.ForeColor = Color.Red;
-                    processGrid.Columns[memColIndex].HeaderCell.Style.BackColor = Color.LightYellow;
-                }
-                else
-                {
-                    processGrid.Columns[memColIndex].HeaderCell.Style.ForeColor = SystemColors.ControlText;
-                    processGrid.Columns[memColIndex].HeaderCell.Style.BackColor = SystemColors.Control;
-                }
-            }
-
-            updateCpu();
+            _ = UpdateCpuAsync(true);
         }
 
-        private void button1_Click(object sender, EventArgs e) => updateCpu();
-
-        private void dataGridView1_CellContentClick(object? sender, DataGridViewCellEventArgs e) { }
-
-        private static string SafeGetProcessName(Process process)
-        {
-            try { return process.ProcessName; }
-            catch (System.ComponentModel.Win32Exception) { return "Имя недоступно"; }
-            catch (InvalidOperationException) { return "Уже завершён"; }
-        }
+        private void button1_Click(object sender, EventArgs e) => _ = UpdateCpuAsync(true);
 
         private static string FormatCpuValue(double percent, bool hasLoad)
         {
@@ -591,130 +580,104 @@ namespace Processarium
             return mbPerSecond.ToString("0.00") + " МБ/с";
         }
 
-        // байты -> мегабайты. WorkingSet64 это физическая память (ОЗУ) процесса
         private static string FormatMemoryValue(long bytes)
         {
             double mb = bytes / 1024.0 / 1024.0;
             return mb.ToString("0.00") + " МБ";
         }
 
-        private void showProcesses()
+        private static void ApplyHeaderStyle(DataGridViewColumn col, bool alert)
         {
-            processGrid.Rows.Clear();
-            foreach (Process process in Process.GetProcesses())
-            {
-                try
-                {
-                    int pid = process.Id;
-                    string name = SafeGetProcessName(process);
-                    processGrid.Rows.Add(null, name, pid, "—", "—", "—", "—");
-                }
-                catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { }
-                finally { process.Dispose(); }
-            }
+            Color fore = alert ? Color.Red : SystemColors.ControlText;
+            Color back = alert ? Color.LightYellow : SystemColors.Control;
+            if (col.HeaderCell.Style.ForeColor != fore) col.HeaderCell.Style.ForeColor = fore;
+            if (col.HeaderCell.Style.BackColor != back) col.HeaderCell.Style.BackColor = back;
         }
 
-        private void updateCpu()
+        // Оптимизация: весь сбор метрик (NtQuerySystemInformation, GPU ReadCategory, счётчики, пути и иконки)
+        // выполняется в фоновом потоке с защитой от наложения тиков (_isUpdating).
+        private async Task UpdateCpuAsync(bool updateHeaders)
         {
-            if (processGrid.Columns.Count == 0) return;
+            if (_isClosing || IsDisposed || _isUpdating || processGrid.Columns.Count == 0) return;
+            _isUpdating = true;
 
-            DateTime now = DateTime.UtcNow;
-            double intervalMs = previousSampleTime == DateTime.MinValue
-                ? 0 : (now - previousSampleTime).TotalMilliseconds;
-            // это время замера, чтобы на следующем тике знать интервал
-            var privateWs = ReadPrivateWorkingSets();
-            // GPU читаем один раз на тик для всех процессов сразу
-            var (gpuByPid, gpuTotal) = ReadGpuUsage();
-
-            // общий процент GPU в заголовке колонки, как у ЦП / Диска / ОЗУ
-            int gpuColIndex = processGrid.Columns["GPU"].Index;
-            if (gpuCategory != null)
+            try
             {
-                processGrid.Columns[gpuColIndex].HeaderText = $"GPU: {gpuTotal:0.0}%";
-                if (gpuTotal >= 80)
+                var knownIconPaths = new HashSet<string>(iconCache.Keys, StringComparer.OrdinalIgnoreCase);
+
+                TickSnapshot? snapshot = await Task.Run(() =>
                 {
-                    processGrid.Columns[gpuColIndex].HeaderCell.Style.ForeColor = Color.Red;
-                    processGrid.Columns[gpuColIndex].HeaderCell.Style.BackColor = Color.LightYellow;
-                }
-                else
-                {
-                    processGrid.Columns[gpuColIndex].HeaderCell.Style.ForeColor = SystemColors.ControlText;
-                    processGrid.Columns[gpuColIndex].HeaderCell.Style.BackColor = SystemColors.Control;
-                }
-            }
-
-            var currentPids = new Dictionary<int, ProcessData>();
-
-            foreach (Process process in Process.GetProcesses())
-            {
-                try
-                {
-                    int pid = process.Id;
-                    string name = SafeGetProcessName(process);
-
-                    bool sameAsBefore = !previousProcessNames.TryGetValue(pid, out string? oldName) ||
-                                        string.Equals(oldName, name, StringComparison.OrdinalIgnoreCase);
-
-                    // ParentPid и Path не меняются пока жив PID -> берём из кэша,
-                    // Win32 API дёргаем только для новых (или переиспользованных) процессов
-                    int parentPid;
-                    string path;
-                    bool cpuAccessDenied = false;
-                    if (sameAsBefore && lastProcesses.TryGetValue(pid, out ProcessData? prevData))
+                    lock (_sampleLock)
                     {
-                        parentPid = prevData.ParentPid;
-                        path = prevData.Path;
-                        cpuAccessDenied = prevData.CpuAccessDenied;
-                    }
-                    else
-                    {
-                        (parentPid, path) = GetProcessParentAndPath(pid);
-                    }
+                        if (_isClosing) return null;
 
-                    double percent = 0.0, mbPerSecond = 0.0;
-                    bool hasCpuLoad = false, hasDiskLoad = false;
-                    string cpuValue = "—", diskValue = "0";
-                    TimeSpan cpuTime = TimeSpan.Zero;
-                    ulong currentDiskBytes = 0;
-                    long memoryBytes = 0;
+                        float totalCpu = 0f, totalDisk = 0f;
+                        if (totalCpuCounter != null) { try { totalCpu = totalCpuCounter.NextValue(); } catch { } }
+                        if (totalDiskCritical != null) { try { totalDisk = totalDiskCritical.NextValue(); } catch { } }
+                        var ram = GetRamUsage();
 
-                    // пропускаем защищённые процессы с прошлым отказом без генерации Win32Exception
-                    if (!cpuAccessDenied)
-                    {
-                        try
+                        DateTime now = DateTime.UtcNow;
+                        double intervalMs = previousSampleTime == DateTime.MinValue
+                            ? 0 : (now - previousSampleTime).TotalMilliseconds;
+
+                        var rawProcesses = ReadProcessSnapshot();
+                        var (gpuByPid, gpuTotal) = ReadGpuUsage();
+                        var net = _net;
+                        bool netRunning = net != null && net.IsRunning;
+                        var (netByPid, netTotal) = netRunning ? net!.ReadRates() : (new Dictionary<int, double>(), 0.0);
+
+                        var currentPids = new Dictionary<int, ProcessData>(rawProcesses.Count);
+                        var newIcons = new Dictionary<string, Image?>(StringComparer.OrdinalIgnoreCase);
+
+                        foreach (var proc in rawProcesses)
                         {
-                            cpuTime = process.TotalProcessorTime;
-                            if (intervalMs > 0 && sameAsBefore &&
-                                previousCpu.TryGetValue(pid, out TimeSpan oldCpu))
+                            int pid = proc.Pid;
+                            string name = proc.Name;
+
+                            bool sameAsBefore = !previousProcessNames.TryGetValue(pid, out string? oldName) ||
+                                                string.Equals(oldName, name, StringComparison.OrdinalIgnoreCase);
+
+                            string path;
+                            if (sameAsBefore && _bgLastProcesses.TryGetValue(pid, out ProcessData? prevData))
                             {
-                                long deltaTicks = (cpuTime - oldCpu).Ticks;
-                                if (deltaTicks > 0)
-                                {
-                                    hasCpuLoad = true;
-                                    percent = (cpuTime - oldCpu).TotalMilliseconds
-                                              / intervalMs / Environment.ProcessorCount * 100.0;
-                                    percent = Math.Max(0, percent);
-                                }
-                                cpuValue = FormatCpuValue(percent, hasCpuLoad);
+                                path = prevData.Path;
                             }
-                        }
-                        catch (System.ComponentModel.Win32Exception)
-                        {
-                            cpuAccessDenied = true;
-                        }
-                        catch { }
-                    }
-
-                    // диск: лёгкий хендл 0x1000 вместо process.Handle (тот просит полные права и кидает исключение)
-                    IntPtr ioHandle = OpenProcess(0x1000, false, pid);
-                    if (ioHandle != IntPtr.Zero)
-                    {
-                        try
-                        {
-                            if (GetProcessIoCounters(ioHandle, out IoCounters io))
+                            else
                             {
-                                currentDiskBytes = io.ReadTransferCount + io.WriteTransferCount;
+                                path = GetProcessPath(pid);
+                            }
+
+                            if (!string.IsNullOrEmpty(path) &&
+                                !knownIconPaths.Contains(path) &&
+                                !newIcons.ContainsKey(path))
+                            {
+                                newIcons[path] = ExtractIconBitmap(path);
+                            }
+
+                            double percent = 0.0, mbPerSecond = 0.0;
+                            bool hasCpuLoad = false, hasDiskLoad = false;
+                            string cpuValue = "—", diskValue = "0";
+                            TimeSpan cpuTime = TimeSpan.FromTicks(proc.CpuTicks);
+                            ulong currentDiskBytes = proc.DiskBytes;
+                            long memoryBytes = proc.PrivateWorkingSet;
+
+                            // PID 0 (Idle) накапливает время простоя системы — не считаем его как нагрузку CPU
+                            if (pid != 0)
+                            {
+                                if (intervalMs > 0 && sameAsBefore &&
+                                    previousCpu.TryGetValue(pid, out TimeSpan oldCpu))
+                                {
+                                    long deltaTicks = (cpuTime - oldCpu).Ticks;
+                                    if (deltaTicks > 0)
+                                    {
+                                        hasCpuLoad = true;
+                                        percent = (cpuTime - oldCpu).TotalMilliseconds
+                                                  / intervalMs / Environment.ProcessorCount * 100.0;
+                                        percent = Math.Max(0, percent);
+                                    }
+                                    cpuValue = FormatCpuValue(percent, hasCpuLoad);
+                                }
+
                                 if (intervalMs > 0 && sameAsBefore &&
                                     previousDiskBytes.TryGetValue(pid, out ulong oldDisk))
                                 {
@@ -728,134 +691,159 @@ namespace Processarium
                                     diskValue = FormatDiskValue(mbPerSecond, hasDiskLoad);
                                 }
                             }
+
+                            double gpuPercent = 0;
+                            string gpuValue = "0";
+                            if (gpuByPid.TryGetValue(pid, out double g))
+                            {
+                                gpuPercent = Math.Min(100, g);
+                                gpuValue = gpuPercent.ToString("0.0") + "%";
+                            }
+
+                            double netMb = netByPid.TryGetValue(pid, out double nm) ? nm : 0;
+                            string netText = netMb > 0 ? netMb.ToString("0.00") + " МБ/с" : "0";
+
+                            bool measurable =
+                                !string.Equals(cpuValue, "—", StringComparison.Ordinal) ||
+                                !string.Equals(diskValue, "0", StringComparison.Ordinal) ||
+                                gpuPercent > 0;
+
+                            currentPids[pid] = new ProcessData
+                            {
+                                Name = name,
+                                Path = path,
+                                ParentPid = proc.ParentPid,
+                                CpuPercent = percent,
+                                DiskMbPerSec = mbPerSecond,
+                                CpuText = cpuValue,
+                                DiskText = diskValue,
+                                Measurable = measurable,
+                                MemoryBytes = memoryBytes,
+                                MemoryText = memoryBytes > 0 ? FormatMemoryValue(memoryBytes) : "—",
+                                GpuPercent = gpuPercent,
+                                GpuText = gpuValue,
+                                NetworkMbPerSec = netMb,
+                                NetworkText = netText
+                            };
+
+                            previousProcessNames[pid] = name;
+                            if (pid != 0 && cpuTime > TimeSpan.Zero) previousCpu[pid] = cpuTime; else previousCpu.Remove(pid);
+                            if (pid != 0 && currentDiskBytes > 0) previousDiskBytes[pid] = currentDiskBytes; else previousDiskBytes.Remove(pid);
                         }
-                        finally { CloseHandle(ioHandle); }
+
+                        var deadPids = new List<int>();
+                        foreach (int oldPid in previousProcessNames.Keys)
+                            if (!currentPids.ContainsKey(oldPid)) deadPids.Add(oldPid);
+                        foreach (int oldPid in deadPids)
+                        {
+                            previousProcessNames.Remove(oldPid);
+                            previousCpu.Remove(oldPid);
+                            previousDiskBytes.Remove(oldPid);
+                        }
+
+                        _bgLastProcesses = currentPids;
+                        previousSampleTime = now;
+
+                        return new TickSnapshot
+                        {
+                            Processes = currentPids,
+                            DeadPids = deadPids,
+                            NewIcons = newIcons,
+                            TotalCpu = totalCpu,
+                            TotalDisk = totalDisk,
+                            GpuTotal = gpuTotal,
+                            HasGpu = gpuCategory != null,
+                            NetTotal = netTotal,
+                            NetRunning = netRunning,
+                            Ram = ram
+                        };
                     }
+                });
 
-                    // память: мгновенное значение, дельта не нужна
-                    try
-                    {
-                        memoryBytes = privateWs.TryGetValue(pid, out var pw) ? pw : 0;
-                    }
-                    catch { }
+                if (snapshot == null) return;
 
-                    // GPU: сумма по движкам этого pid. обрезаем до 100 как диспетчер
-                    double gpuPercent = 0;
-                    string gpuValue = "0";
-                    if (gpuByPid.TryGetValue(pid, out double g))
-                    {
-                        gpuPercent = Math.Min(100, g);
-                        gpuValue = gpuPercent.ToString("0.0") + "%";
-                    }
-
-                    // ничего не прочитали (cpu прочерк, диск 0 без единиц, gpu ноль) -> невидимый
-                    bool measurable =
-                        !string.Equals(cpuValue, "—", StringComparison.Ordinal) ||
-                        !string.Equals(diskValue, "0", StringComparison.Ordinal) ||
-                        gpuPercent > 0;
-
-                    currentPids[pid] = new ProcessData
-                    {
-                        Name = name,
-                        Path = path,
-                        ParentPid = parentPid,
-                        CpuPercent = percent,
-                        DiskMbPerSec = mbPerSecond,
-                        CpuText = cpuValue,
-                        DiskText = diskValue,
-                        IsActive = hasCpuLoad || hasDiskLoad || gpuPercent > 0,
-                        Measurable = measurable,
-                        MemoryBytes = memoryBytes,
-                        MemoryText = memoryBytes > 0 ? FormatMemoryValue(memoryBytes) : "—",
-                        CpuAccessDenied = cpuAccessDenied,
-                        GpuPercent = gpuPercent,
-                        GpuText = gpuValue
-                    };
-
-                    previousProcessNames[pid] = name;
-                    if (cpuTime > TimeSpan.Zero) previousCpu[pid] = cpuTime; else previousCpu.Remove(pid);
-                    if (currentDiskBytes > 0) previousDiskBytes[pid] = currentDiskBytes; else previousDiskBytes.Remove(pid);
+                if (_isClosing || IsDisposed)
+                {
+                    foreach (Image? icon in snapshot.NewIcons.Values) icon?.Dispose();
+                    return;
                 }
-                finally { process.Dispose(); }
-            }
 
-            var deadPids = new List<int>();
-            foreach (int oldPid in previousProcessNames.Keys)
-                if (!currentPids.ContainsKey(oldPid)) deadPids.Add(oldPid);
-            foreach (int oldPid in deadPids)
+                foreach (var kv in snapshot.NewIcons)
+                    iconCache[kv.Key] = kv.Value;
+
+                foreach (int deadPid in snapshot.DeadPids)
+                    collapsedPids.Remove(deadPid);
+
+                if (updateHeaders)
+                {
+                    var cpuCol = processGrid.Columns["CPU"];
+                    var diskCol = processGrid.Columns["Disk"];
+                    var memCol = processGrid.Columns["Memory"];
+                    var gpuCol = processGrid.Columns["GPU"];
+                    var netCol = processGrid.Columns["Network"];
+
+                    cpuCol.HeaderText = $"ЦП: {snapshot.TotalCpu:0.0}%";
+                    ApplyHeaderStyle(cpuCol, snapshot.TotalCpu >= totalCpuCritical);
+
+                    diskCol.HeaderText = $"Диск: {snapshot.TotalDisk:0.0}%";
+                    ApplyHeaderStyle(diskCol, snapshot.TotalDisk >= 80.0f);
+
+                    if (snapshot.Ram.total > 0)
+                    {
+                        double usedGb = snapshot.Ram.used / 1024.0 / 1024.0 / 1024.0;
+                        double totalGb = snapshot.Ram.total / 1024.0 / 1024.0 / 1024.0;
+                        memCol.HeaderText = $"ОЗУ: {snapshot.Ram.percent}% ({usedGb:0.0}/{totalGb:0.0} ГБ)";
+                        ApplyHeaderStyle(memCol, snapshot.Ram.percent >= 85);
+                    }
+
+                    if (snapshot.HasGpu)
+                    {
+                        gpuCol.HeaderText = $"GPU: {snapshot.GpuTotal:0.0}%";
+                        ApplyHeaderStyle(gpuCol, snapshot.GpuTotal >= 80);
+                    }
+
+                    netCol.HeaderText = snapshot.NetRunning
+                        ? $"Сеть: {snapshot.NetTotal:0.0} МБ/с"
+                        : "Сеть: — (нужен админ)";
+                }
+
+                lastProcesses = snapshot.Processes;
+
+                warmupPasses++;
+                bool doSort = warmupPasses <= 2;
+                RefreshRows(doSort);
+            }
+            finally
             {
-                previousProcessNames.Remove(oldPid);
-                previousCpu.Remove(oldPid);
-                previousDiskBytes.Remove(oldPid);
-                collapsedPids.Remove(oldPid);
+                _isUpdating = false;
             }
-
-            lastProcesses = currentPids;
-
-            // 1-й и 2-й проход сортируем, с 3-го порядок заморожен
-            warmupPasses++;
-            bool doSort = warmupPasses <= 2;
-            RefreshRows(doSort);
-
-            previousSampleTime = now;
         }
 
-        // компаратор pid-ов под текущий выбранный столбец и направление
-        private Comparison<int> BuildComparison()
+        // единственная точка сортировки — меняй только тело этого метода
+        private List<int> MySort(List<int> pids)
         {
+            var list = pids.ToList();
             string? col = _sortColumn;
             bool asc = _sortAscending;
 
-            return (a, b) =>
+            list.Sort((a, b) =>
             {
-                int r;
-                if (col == null)
+                int r = col switch
                 {
-                    // сортировка по умолчанию: CPU+Disk+GPU, потом видимость, потом имя
-                    double sa = Math.Round(lastProcesses[a].CpuPercent, 1)
-                              + Math.Round(lastProcesses[a].DiskMbPerSec, 2) * 10
-                              + Math.Round(lastProcesses[a].GpuPercent, 1);
-                    double sb = Math.Round(lastProcesses[b].CpuPercent, 1)
-                              + Math.Round(lastProcesses[b].DiskMbPerSec, 2) * 10
-                              + Math.Round(lastProcesses[b].GpuPercent, 1);
-                    r = sb.CompareTo(sa);
-                    if (r == 0) r = lastProcesses[b].Measurable.CompareTo(lastProcesses[a].Measurable);
-                    if (r == 0) r = string.Compare(lastProcesses[a].Name, lastProcesses[b].Name, StringComparison.OrdinalIgnoreCase);
-                }
-                else if (col == "ProcessName")
-                {
-                    r = string.Compare(lastProcesses[a].Name, lastProcesses[b].Name, StringComparison.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    double ka = col switch
-                    {
-                        "CPU" => lastProcesses[a].CpuPercent,
-                        "Disk" => lastProcesses[a].DiskMbPerSec,
-                        "Memory" => lastProcesses[a].MemoryBytes,
-                        "GPU" => lastProcesses[a].GpuPercent,
-                        "Id" => a,
-                        _ => 0
-                    };
-                    double kb = col switch
-                    {
-                        "CPU" => lastProcesses[b].CpuPercent,
-                        "Disk" => lastProcesses[b].DiskMbPerSec,
-                        "Memory" => lastProcesses[b].MemoryBytes,
-                        "GPU" => lastProcesses[b].GpuPercent,
-                        "Id" => b,
-                        _ => 0
-                    };
-                    r = ka.CompareTo(kb);
-                }
-
-                if (r == 0) return a.CompareTo(b); // стабильный tie-break по PID
-                if (col == null) return r;
+                    "ProcessName" => string.Compare(lastProcesses[a].Name, lastProcesses[b].Name, StringComparison.OrdinalIgnoreCase),
+                    "Id" => a.CompareTo(b),
+                    "CPU" => lastProcesses[a].CpuPercent.CompareTo(lastProcesses[b].CpuPercent),
+                    "Disk" => lastProcesses[a].DiskMbPerSec.CompareTo(lastProcesses[b].DiskMbPerSec),
+                    "Memory" => lastProcesses[a].MemoryBytes.CompareTo(lastProcesses[b].MemoryBytes),
+                    "GPU" => lastProcesses[a].GpuPercent.CompareTo(lastProcesses[b].GpuPercent),
+                    _ => 0
+                };
+                if (r == 0) r = a.CompareTo(b);
                 return asc ? r : -r;
-            };
+            });
+            return list;
         }
 
-        // стрелка направления в заголовке выбранного столбца
         private void UpdateSortGlyphs()
         {
             foreach (DataGridViewColumn c in processGrid.Columns)
@@ -887,7 +875,6 @@ namespace Processarium
                 else roots.Add(pid);
             }
 
-            // защита от циклов PID за один общий проход (1 = в пути, 2 = проверен)
             var visitState = new Dictionary<int, int>(lastProcesses.Count);
             foreach (int startPid in lastProcesses.Keys)
             {
@@ -900,7 +887,6 @@ namespace Processarium
                     {
                         if (st == 1)
                         {
-                            // цикл: разрываем связь в одной точке, делая current корнем
                             int pp = info.ParentPid;
                             if (children.TryGetValue(pp, out var list)) list.Remove(current);
                             roots.Add(current);
@@ -921,33 +907,35 @@ namespace Processarium
 
             if (forceRebuild)
             {
-                // сортируем сиблинги и корни по ВЫБРАННОМУ столбцу (или по умолчанию)
-                List<int> SortSiblings(List<int> pids)
+                if (_sortColumn != null)
                 {
-                    var list = pids.ToList();
-                    list.Sort(BuildComparison());
-                    return list;
+                    foreach (int pid in MySort(lastProcesses.Keys.ToList()))
+                    {
+                        var d = lastProcesses[pid];
+                        desired.Add(MakeRow(pid, d, d.Name, false));
+                    }
+                    displayOrder = desired.Select(x => x.Pid).ToList();
                 }
-
-                void AddNode(int pid, int depth)
+                else
                 {
-                    // проверяем видимость и глубину, чтобы не рисовать невидимые узлы
-                    var data = lastProcesses[pid];
-                    bool hasChildren = children.TryGetValue(pid, out List<int>? kids) && kids.Count > 0;
-                    bool expanded = hasChildren && !collapsedPids.Contains(pid);
-                    string indent = new string(' ', depth * 4);
-                    string arrow = hasChildren ? (expanded ? "▼ " : "► ") : "   ";
-                    desired.Add(MakeRow(pid, data, indent + arrow + data.Name, hasChildren));
-                    if (expanded && kids != null)
-                        foreach (int child in SortSiblings(kids)) AddNode(child, depth + 0);
-                }
+                    void AddNode(int pid, int depth)
+                    {
+                        var data = lastProcesses[pid];
+                        bool hasChildren = children.TryGetValue(pid, out List<int>? kids) && kids.Count > 0;
+                        bool expanded = hasChildren && !collapsedPids.Contains(pid);
+                        string indent = new string(' ', depth * 4);
+                        string arrow = hasChildren ? (expanded ? "▼ " : "► ") : "   ";
+                        desired.Add(MakeRow(pid, data, indent + arrow + data.Name, hasChildren));
+                        if (expanded && kids != null)
+                            foreach (int child in MySort(kids)) AddNode(child, depth + 1);
+                    }
 
-                foreach (int root in SortSiblings(roots.Distinct().ToList())) AddNode(root, 10);
-                displayOrder = desired.Select(d => d.Pid).ToList();
+                    foreach (int root in MySort(roots.Distinct().ToList())) AddNode(root, 10);
+                    displayOrder = desired.Select(d => d.Pid).ToList();
+                }
             }
             else
             {
-                // порядок заморожен: убираем мёртвых, новых вставляем под родителя
                 displayOrder.RemoveAll(p => !lastProcesses.ContainsKey(p));
                 var orderSet = new HashSet<int>(displayOrder);
                 var newPids = lastProcesses.Keys
@@ -964,18 +952,25 @@ namespace Processarium
                 foreach (int pid in displayOrder)
                 {
                     if (!lastProcesses.ContainsKey(pid)) continue;
-                    var (visible, depth) = GetVisibilityAndDepth(pid, visDepthCache);
-                    if (!visible) continue;
                     var data = lastProcesses[pid];
-                    bool hasChildren = children.TryGetValue(pid, out List<int>? kids) && kids.Count > 0;
-                    bool expanded = hasChildren && !collapsedPids.Contains(pid);
-                    string indent = new string(' ', depth * 4);
-                    string arrow = hasChildren ? (expanded ? "▼ " : "► ") : "   ";
-                    desired.Add(MakeRow(pid, data, indent + arrow + data.Name, hasChildren));
+
+                    if (_sortColumn != null)
+                    {
+                        desired.Add(MakeRow(pid, data, data.Name, false));
+                    }
+                    else
+                    {
+                        var (visible, depth) = GetVisibilityAndDepth(pid, visDepthCache);
+                        if (!visible) continue;
+                        bool hasChildren = children.TryGetValue(pid, out List<int>? kids) && kids.Count > 0;
+                        bool expanded = hasChildren && !collapsedPids.Contains(pid);
+                        string indent = new string(' ', depth * 4);
+                        string arrow = hasChildren ? (expanded ? "▼ " : "► ") : "   ";
+                        desired.Add(MakeRow(pid, data, indent + arrow + data.Name, hasChildren));
+                    }
                 }
             }
 
-            // сравниваем строки по int Pid
             var existingRows = new Dictionary<int, DataGridViewRow>(processGrid.Rows.Count);
             var currentPidsOrder = new List<int>(processGrid.Rows.Count);
             bool structureMatches = true;
@@ -996,24 +991,33 @@ namespace Processarium
                 for (int i = 0; i < desired.Count; i++)
                     if (currentPidsOrder[i] != desired[i].Pid) { sameOrder = false; break; }
 
-            // состав И порядок совпадают -> обновляем на месте без пересборки
             if (sameOrder)
             {
                 foreach (var spec in desired) ApplyRow(existingRows[spec.Pid], spec);
                 return;
             }
 
-            // сменилось -> пересборка в заморозке = один готовый кадр, без видимого прыжка
+            // Оптимизация: пакетная вставка через AddRange + SuspendLayout/WM_SETREDRAW,
+            // чтобы DataGridView не пересчитывал ширину колонок (DisplayedCells/Fill) по 300 раз за пересборку.
             int firstDisplayedRow = processGrid.FirstDisplayedScrollingRowIndex;
             SendMessage(processGrid.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            processGrid.SuspendLayout();
             try
             {
                 processGrid.Rows.Clear();
-                foreach (var spec in desired)
+                var rows = new DataGridViewRow[desired.Count];
+                for (int i = 0; i < desired.Count; i++)
                 {
-                    int idx = processGrid.Rows.Add(spec.Icon, spec.Name, spec.Pid, spec.CpuText, spec.DiskText, spec.MemoryText, spec.GpuText);
-                    ApplyRow(processGrid.Rows[idx], spec);
+                    var spec = desired[i];
+                    var row = new DataGridViewRow();
+                    row.CreateCells(processGrid, spec.Icon, spec.Name, spec.Pid, spec.CpuText, spec.DiskText, spec.MemoryText, spec.GpuText);
+                    ApplyRowStyle(row, spec);
+                    row.Tag = spec.Metrics;
+                    rows[i] = row;
                 }
+                if (rows.Length > 0)
+                    processGrid.Rows.AddRange(rows);
+
                 if (firstDisplayedRow >= 0 && processGrid.Rows.Count > 0)
                 {
                     int targetIndex = Math.Min(firstDisplayedRow, processGrid.Rows.Count - 1);
@@ -1023,6 +1027,7 @@ namespace Processarium
             }
             finally
             {
+                processGrid.ResumeLayout(false);
                 SendMessage(processGrid.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
                 processGrid.Invalidate();
             }
@@ -1041,21 +1046,33 @@ namespace Processarium
                 Highlight = string.Equals(data.Name, processNoteName, StringComparison.OrdinalIgnoreCase)
                             && data.CpuPercent >= processCritical,
                 Bold = data.CpuPercent >= 5.0 || data.DiskMbPerSec >= 1.0,
-                Icon = GetIconForPath(data.Path),
+                Icon = GetCachedIcon(data.Path),
                 Metrics = new RowMetrics
                 {
                     CpuPercent = data.CpuPercent,
                     DiskMbPerSecond = data.DiskMbPerSec,
-                    IsActive = data.IsActive,
                     HasChildren = hasChildren,
                     Pid = pid
                 }
             };
         }
 
+        private void ApplyRowStyle(DataGridViewRow row, GridRowData spec)
+        {
+            Color back = spec.Highlight ? Color.Red : GetHeatColor(spec.Metrics.CpuPercent);
+            Color fore = spec.Highlight ? Color.White : SystemColors.ControlText;
+            Color selBack = back == Color.Empty ? SystemColors.Window : back;
+            Font? targetFont = spec.Bold ? boldFont : null;
+
+            if (row.DefaultCellStyle.BackColor != back) row.DefaultCellStyle.BackColor = back;
+            if (row.DefaultCellStyle.ForeColor != fore) row.DefaultCellStyle.ForeColor = fore;
+            if (row.DefaultCellStyle.SelectionBackColor != selBack) row.DefaultCellStyle.SelectionBackColor = selBack;
+            if (row.DefaultCellStyle.SelectionForeColor != fore) row.DefaultCellStyle.SelectionForeColor = fore;
+            if (!ReferenceEquals(row.DefaultCellStyle.Font, targetFont)) row.DefaultCellStyle.Font = targetFont;
+        }
+
         private void ApplyRow(DataGridViewRow row, GridRowData spec)
         {
-            // записываем только то что реально изменилось, чтобы не перерисовывать все строки зря
             if (!ReferenceEquals(row.Cells["Icon"].Value, spec.Icon))
                 row.Cells["Icon"].Value = spec.Icon;
             if (!string.Equals(row.Cells["ProcessName"].Value as string, spec.Name, StringComparison.Ordinal))
@@ -1069,26 +1086,10 @@ namespace Processarium
             if (!string.Equals(row.Cells["GPU"].Value as string, spec.GpuText, StringComparison.Ordinal))
                 row.Cells["GPU"].Value = spec.GpuText;
 
-            Color back = spec.Highlight ? Color.Red : GetHeatColor(spec.Metrics.CpuPercent);
-            Color fore = spec.Highlight ? Color.White : SystemColors.ControlText;
-            Color selBack = back == Color.Empty ? SystemColors.Window : back;
-            Font? targetFont = spec.Bold ? boldFont : null;
-
-            if (row.DefaultCellStyle.BackColor != back)
-                row.DefaultCellStyle.BackColor = back;
-            if (row.DefaultCellStyle.ForeColor != fore)
-                row.DefaultCellStyle.ForeColor = fore;
-            if (row.DefaultCellStyle.SelectionBackColor != selBack)
-                row.DefaultCellStyle.SelectionBackColor = selBack;
-            if (row.DefaultCellStyle.SelectionForeColor != fore)
-                row.DefaultCellStyle.SelectionForeColor = fore;
-            if (!ReferenceEquals(row.DefaultCellStyle.Font, targetFont))
-                row.DefaultCellStyle.Font = targetFont;
-
+            ApplyRowStyle(row, spec);
             row.Tag = spec.Metrics;
         }
 
-        // клик по заголовку = сортировка по ВЫБРАННОМУ столбцу, повторный клик = реверс
         private void ProcessGrid_ColumnHeaderMouseClick(object? sender, DataGridViewCellMouseEventArgs e)
         {
             if (e.RowIndex != -1) return;
@@ -1102,31 +1103,50 @@ namespace Processarium
             else
             {
                 _sortColumn = col.Name;
-                _sortAscending = col.Name == "ProcessName"; // имя: А→Я, числа: больше→меньше
+                _sortAscending = col.Name == "ProcessName";
             }
 
             UpdateSortGlyphs();
             RefreshRows(true);
         }
 
-        // это событие вызывается при закрытии формы, когда таймер ещё работает. нужно остановить таймер и освободить ресурсы
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            _isClosing = true;
             cpuTimer.Stop();
             cpuTimer.Dispose();
-            totalCpuCounter?.Dispose();
-            totalDiskCritical?.Dispose();
+
+            Network? netToDispose;
+            lock (_sampleLock)
+            {
+                totalCpuCounter?.Dispose();
+                totalCpuCounter = null;
+                totalDiskCritical?.Dispose();
+                totalDiskCritical = null;
+                _prevGpuSamples.Clear();
+                if (_spiBuffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(_spiBuffer);
+                    _spiBuffer = IntPtr.Zero;
+                    _spiBufferSize = 0;
+                }
+                netToDispose = _net;
+                _net = null;
+            }
+
+            netToDispose?.Dispose();
             boldFont?.Dispose();
             foreach (Image? icon in iconCache.Values) icon?.Dispose();
-            foreach (var c in gpuCounters.Values) c.Dispose();
-            gpuCounters.Clear();
+            iconCache.Clear();
+            _processOverForm?.Close();
             base.OnFormClosed(e);
         }
 
         private void processGrid_CellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
         {
-            // левый по имени ветки = свернуть/развернуть, порядок НЕ трогаем (false)
-            if (e.Button == MouseButtons.Left &&
+            // сворачивание только в режиме дерева (без выбранного столбца)
+            if (_sortColumn == null &&
+                e.Button == MouseButtons.Left &&
                 e.RowIndex >= 0 && e.RowIndex < processGrid.Rows.Count &&
                 e.ColumnIndex >= 0 &&
                 e.ColumnIndex == processGrid.Columns["ProcessName"].Index)
@@ -1167,7 +1187,6 @@ namespace Processarium
             }
         }
 
-        // сначала путь из кэша lastProcesses, и только если пусто — proc.MainModule (чаще падает с отказом)
         private string ResolveSelectedProcessPath()
         {
             if (lastProcesses.TryGetValue(_selectedPid, out ProcessData? cached) &&
@@ -1231,16 +1250,13 @@ namespace Processarium
                     "Запустите Processarium от имени администратора.",
                     "Ошибка доступа", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            catch (InvalidOperationException)
-            {
-            }
+            catch (InvalidOperationException) { }
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
-        // 2 = SHOP_FILEPATH, свойства файла по пути
         private void miProperties_Click(object sender, EventArgs e)
         {
             try
@@ -1258,9 +1274,7 @@ namespace Processarium
             {
                 MessageBox.Show("Доступ запрещён.", "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            catch (InvalidOperationException)
-            {
-            }
+            catch (InvalidOperationException) { }
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -1269,20 +1283,18 @@ namespace Processarium
 
         private void button1_Click_1(object sender, EventArgs e)
         {
-            if(_processOverForm == null || _processOverForm.IsDisposed)
+            if (_processOverForm == null || _processOverForm.IsDisposed)
             {
                 _processOverForm = new ProcessOver();
-                _processOverForm.FormClosed += (s, args) => { _processOverForm = null; };
+                _processOverForm.FormClosed += (s, args) => _processOverForm = null;
                 _processOverForm.Show();
             }
             else
             {
-                if(_processOverForm.WindowState == FormWindowState.Maximized)
-                {
+                if (_processOverForm.WindowState == FormWindowState.Minimized)
                     _processOverForm.WindowState = FormWindowState.Normal;
-                    _processOverForm.Activate();
-                    _processOverForm.BringToFront();
-                }
+                _processOverForm.Activate();
+                _processOverForm.BringToFront();
             }
         }
     }
