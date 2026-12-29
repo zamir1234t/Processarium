@@ -1,8 +1,6 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Security.Principal;
-using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers;
@@ -12,19 +10,11 @@ namespace Processarium
 {
     public sealed class Network : IDisposable
     {
-        private sealed class ByteCounter
-        {
-            public long Bytes;
-        }
-
         private TraceEventSession? _session;
         private readonly ConcurrentQueue<NetworkSample> _samples = new();
-        private readonly ConcurrentDictionary<int, ByteCounter> _bytesByPid = new();
-        private long _totalBytes;
         private DateTime _lastRead = DateTime.MinValue;
-        private bool _disposed;
 
-        public bool IsRunning => _session != null && !_disposed;
+        public bool IsRunning => _session != null;
 
         public struct NetworkSample
         {
@@ -34,57 +24,51 @@ namespace Processarium
             public long BytesReceived;
         }
 
-        private static bool IsAdministrator()
+        public sealed class Endpoint
         {
-            try
-            {
-                using var identity = WindowsIdentity.GetCurrent();
-                var principal = new WindowsPrincipal(identity);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-            catch
-            {
-                return false;
-            }
+            public string Proto = "";
+            public string RemoteIp = "";
+            public int RemotePort;
+            public string LocalIp = "";
+            public int LocalPort;
+            public long Sent;
+            public long Recv;
+            public DateTime LastSeen;
         }
+
+        private readonly ConcurrentDictionary<int, ConcurrentDictionary<string, Endpoint>> _endpoints = new();
 
         public Network()
         {
-            // Без прав администратора kernel ETW-сессия не запустится — не тратим ресурсы на исключение
-            if (!IsAdministrator()) return;
-
             try
             {
                 _session = new TraceEventSession("ProcessariumNetworkSession");
                 _session.EnableKernelProvider(KernelTraceEventParser.Keywords.NetworkTCPIP);
 
-                // Оптимизация: суммируем байты напрямую по PID через Interlocked вместо создания
-                // и постановки в очередь отдельной структуры NetworkSample на каждый сетевой пакет.
-                void Add(int pid, long size)
+                void Add(int pid, long sent, long recv, DateTime ts, string proto, string rip, int rport, string lip, int lport)
                 {
-                    if (size <= 0) return;
-                    var counter = _bytesByPid.GetOrAdd(pid, static _ => new ByteCounter());
-                    Interlocked.Add(ref counter.Bytes, size);
-                    Interlocked.Add(ref _totalBytes, size);
+                    _samples.Enqueue(new NetworkSample { Timestamp = ts, Pid = pid, BytesSent = sent, BytesReceived = recv });
+                    if (rip == "" || rip == "0.0.0.0") return;
+                    var per = _endpoints.GetOrAdd(pid, _ => new ConcurrentDictionary<string, Endpoint>());
+                    string key = proto + "|" + rip + ":" + rport;
+                    var ep = per.GetOrAdd(key, _ => new Endpoint { Proto = proto, RemoteIp = rip, RemotePort = rport, LocalIp = lip, LocalPort = lport });
+                    ep.Sent += sent;
+                    ep.Recv += recv;
+                    ep.LastSeen = ts;
                 }
 
-                _session.Source.Kernel.TcpIpSend += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.TcpIpRecv += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.TcpIpSendIPV6 += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.TcpIpRecvIPV6 += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.UdpIpSend += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.UdpIpRecv += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.UdpIpSendIPV6 += d => Add(d.ProcessID, d.size);
-                _session.Source.Kernel.UdpIpRecvIPV6 += d => Add(d.ProcessID, d.size);
+                _session.Source.Kernel.TcpIpSend += d => Add(d.ProcessID, d.size, 0, d.TimeStamp, "TCP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.TcpIpRecv += d => Add(d.ProcessID, 0, d.size, d.TimeStamp, "TCP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.TcpIpSendIPV6 += d => Add(d.ProcessID, d.size, 0, d.TimeStamp, "TCP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.TcpIpRecvIPV6 += d => Add(d.ProcessID, 0, d.size, d.TimeStamp, "TCP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.UdpIpSend += d => Add(d.ProcessID, d.size, 0, d.TimeStamp, "UDP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.UdpIpRecv += d => Add(d.ProcessID, 0, d.size, d.TimeStamp, "UDP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.UdpIpSendIPV6 += d => Add(d.ProcessID, d.size, 0, d.TimeStamp, "UDP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
+                _session.Source.Kernel.UdpIpRecvIPV6 += d => Add(d.ProcessID, 0, d.size, d.TimeStamp, "UDP", d.daddr.ToString(), d.dport, d.saddr.ToString(), d.sport);
 
-                var session = _session;
-                Task.Run(() => { try { session.Source.Process(); } catch { } });
+                Task.Run(() => { try { _session.Source.Process(); } catch { } });
             }
-            catch
-            {
-                try { _session?.Dispose(); } catch { }
-                _session = null;
-            }
+            catch { _session = null; }
         }
 
         public List<NetworkSample> ReadSamples()
@@ -94,53 +78,45 @@ namespace Processarium
             return list;
         }
 
-        // готовые скорости: МБ/с по pid и суммарно, за интервал с прошлого вызова
         public (Dictionary<int, double> byPid, double totalMbPerSec) ReadRates()
         {
             var now = DateTime.UtcNow;
             double sec = _lastRead == DateTime.MinValue ? 0 : (now - _lastRead).TotalSeconds;
             _lastRead = now;
 
-            long total = Interlocked.Exchange(ref _totalBytes, 0);
+            var sum = new Dictionary<int, long>();
+            long total = 0;
+            while (_samples.TryDequeue(out var s))
+            {
+                sum.TryGetValue(s.Pid, out long old);
+                sum[s.Pid] = old + s.BytesSent + s.BytesReceived;
+                total += s.BytesSent + s.BytesReceived;
+            }
+
             var result = new Dictionary<int, double>();
-
-            if (sec <= 0)
-            {
-                foreach (var kv in _bytesByPid)
-                    Interlocked.Exchange(ref kv.Value.Bytes, 0);
-                return (result, 0);
-            }
-
-            List<int>? inactivePids = null;
-            foreach (var kv in _bytesByPid)
-            {
-                long bytes = Interlocked.Exchange(ref kv.Value.Bytes, 0);
-                if (bytes > 0)
-                    result[kv.Key] = bytes / 1024.0 / 1024.0 / sec;
-                else
-                    (inactivePids ??= new List<int>()).Add(kv.Key);
-            }
-
-            // Очищаем неактивные PID, чтобы словарь не разрастался
-            if (inactivePids != null)
-            {
-                foreach (int pid in inactivePids)
-                {
-                    if (_bytesByPid.TryGetValue(pid, out var counter) &&
-                        Interlocked.Read(ref counter.Bytes) == 0)
-                    {
-                        _bytesByPid.TryRemove(pid, out _);
-                    }
-                }
-            }
-
+            if (sec <= 0) return (result, 0);
+            foreach (var kv in sum) result[kv.Key] = kv.Value / 1024.0 / 1024.0 / sec;
             return (result, total / 1024.0 / 1024.0 / sec);
+        }
+
+        // всё, что реально передавало данные за последние windowSeconds (UDP/QUIC, IPv6, короткие соединения)
+        public Dictionary<int, List<Endpoint>> SnapshotEndpoints(int windowSeconds = 30)
+        {
+            var now = DateTime.UtcNow;
+            var result = new Dictionary<int, List<Endpoint>>();
+            foreach (var kv in _endpoints)
+            {
+                var list = new List<Endpoint>();
+                foreach (var ep in kv.Value.Values)
+                    if ((now - ep.LastSeen).TotalSeconds <= windowSeconds) list.Add(ep);
+                if (list.Count > 0) result[kv.Key] = list;
+                else _endpoints.TryRemove(kv.Key, out _);
+            }
+            return result;
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
             try { _session?.Stop(); } catch { }
             try { _session?.Dispose(); } catch { }
             _session = null;
