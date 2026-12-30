@@ -411,7 +411,7 @@ namespace Processarium
             foreach (double v in engineTotals.Values) if (v > total) total = v;
             return (result, Math.Min(100, total));
         }
-
+        //  это функция для выделения семьи процессов
         private void HighlightFamily(int pid)
         {
             _familyPids.Clear();
@@ -710,7 +710,7 @@ namespace Processarium
 
                             double percent = 0.0, mbPerSecond = 0.0;
                             bool hasCpuLoad = false, hasDiskLoad = false;
-                            string cpuValue = "—", diskValue = "0";
+                            string cpuValue = "0", diskValue = "0";
                             TimeSpan cpuTime = TimeSpan.FromTicks(proc.CpuTicks);
                             ulong currentDiskBytes = proc.DiskBytes;
                             long memoryBytes = proc.PrivateWorkingSet;
