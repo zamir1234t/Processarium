@@ -3,10 +3,12 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -27,6 +29,9 @@ namespace Processarium
         private bool _initialFocusApplied;
         private bool _closed;
 
+        // контекстное меню копирования по ячейке
+        private readonly ContextMenuStrip _cellMenu = new ContextMenuStrip();
+
         private readonly Dictionary<string, string> _dnsCache = new Dictionary<string, string>();
         private readonly Dictionary<string, GeoInfo> _geoCache = new Dictionary<string, GeoInfo>();
         private readonly HashSet<string> _dnsPending = new HashSet<string>();
@@ -38,7 +43,7 @@ namespace Processarium
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-        private const int WM_SETREDRAW = 0x000B;
+        //private const int WM_SETREDRAW = 0x000B;
 
         private sealed class GeoInfo { public string Country = "", City = "", Isp = "", LatLon = ""; }
         private sealed class ProcItem { public int Pid; public string Label = ""; public override string ToString() => Label; }
@@ -93,12 +98,14 @@ namespace Processarium
             AddCol("Site", "Сайт (https)", 190);
             _grid.CellDoubleClick += Grid_CellDoubleClick;
             _grid.ColumnHeaderMouseClick += (s, e) => SortByColumn(e.ColumnIndex);
+            _grid.CellMouseDown += Grid_CellMouseDown;   // ПКМ — меню копирования
+            _grid.KeyDown += Grid_KeyDown;               // Ctrl+C — копировать текущую ячейку
 
             var top = new Panel { Dock = DockStyle.Top, Height = 38, BackColor = Color.White };
             var lbl = new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "ETW = реально передавало (↑/↓ МБ).",
+                Text = "ETW = реально передавало (↑/↓ МБ). ПКМ по ячейке — копировать / подробный отчёт. Ctrl+C — текущая ячейка.",
                 TextAlign = ContentAlignment.MiddleLeft,
                 Padding = new Padding(8, 0, 0, 0)
             };
@@ -116,7 +123,7 @@ namespace Processarium
             Controls.Add(top);
 
             _timer.Tick += (s, e) => RefreshTable();
-            FormClosed += (s, e) => { _closed = true; _timer.Stop(); _timer.Dispose(); };
+            FormClosed += (s, e) => { _closed = true; _timer.Stop(); _timer.Dispose(); _cellMenu.Dispose(); };
             Load += (s, e) => { _timer.Start(); RefreshTable(); StartGeoPump(); };
         }
 
@@ -128,6 +135,263 @@ namespace Processarium
             if (name == "Sent" || name == "Recv" || name == "Rate" || name == "Pid")
                 _grid.Columns[name].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
         }
+
+        // копирование по ячейке
+
+        private void Grid_CellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right) return;
+            if (e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count) return;
+            if (e.ColumnIndex < 0 || e.ColumnIndex >= _grid.Columns.Count) return;
+
+            _grid.CurrentCell = _grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+            BuildCellMenu(e.RowIndex, e.ColumnIndex);
+            _cellMenu.Show(Cursor.Position);
+        }
+
+        private void BuildCellMenu(int rowIndex, int colIndex)
+        {
+            _cellMenu.Items.Clear();
+            var row = _grid.Rows[rowIndex];
+
+            // 1) первым — именно та ячейка, по которой кликнули
+            string clickedVal = Convert.ToString(row.Cells[colIndex].Value) ?? "";
+            string clickedHeader = _grid.Columns[colIndex].HeaderText;
+            var miClicked = new ToolStripMenuItem($"Копировать {clickedHeader}: {Short(clickedVal)}");
+            miClicked.Enabled = clickedVal != "";
+            miClicked.Click += (s, e) => CopyText(clickedVal);
+            _cellMenu.Items.Add(miClicked);
+            _cellMenu.Items.Add(new ToolStripSeparator());
+
+            // 2) каждое остальное поле строки — отдельным пунктом
+            foreach (DataGridViewColumn col in _grid.Columns)
+            {
+                if (col.Index == colIndex) continue;
+                string v = Convert.ToString(row.Cells[col.Index].Value) ?? "";
+                if (v == "" || v == "0" || v == "—") continue;
+                var mi = new ToolStripMenuItem($"{col.HeaderText}: {Short(v)}");
+                string toCopy = v;
+                mi.Click += (s, e) => CopyText(toCopy);
+                _cellMenu.Items.Add(mi);
+            }
+
+            // 3) вся строка целиком
+            _cellMenu.Items.Add(new ToolStripSeparator());
+            var miRow = new ToolStripMenuItem("Копировать всю строку");
+            miRow.Click += (s, e) =>
+            {
+                var parts = new List<string>();
+                foreach (DataGridViewColumn col in _grid.Columns)
+                {
+                    string v = Convert.ToString(row.Cells[col.Index].Value) ?? "";
+                    if (v != "") parts.Add($"{col.HeaderText}: {v}");
+                }
+                CopyText(string.Join(" | ", parts));
+            };
+            _cellMenu.Items.Add(miRow);
+
+            // 4) подробный отчёт о процессе
+            _cellMenu.Items.Add(new ToolStripSeparator());
+            int reportPid = int.TryParse(Convert.ToString(row.Cells["Pid"].Value), out int rp) ? rp : -1;
+            string reportProc = Convert.ToString(row.Cells["Process"].Value) ?? "?";
+            var miReport = new ToolStripMenuItem($"Подробный отчёт о процессе ({reportProc})");
+            miReport.Enabled = reportPid >= 0;
+            miReport.Click += (s, e) => ShowDetailedReport(reportPid, reportProc);
+            _cellMenu.Items.Add(miReport);
+        }
+
+        private static string Short(string s) => s.Length <= 42 ? s : s.Substring(0, 39) + "...";
+
+        private static void CopyText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            try { Clipboard.SetText(text); } catch { }
+        }
+
+        private void Grid_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.Control && e.KeyCode == Keys.C && _grid.CurrentCell != null)
+            {
+                CopyText(Convert.ToString(_grid.CurrentCell.Value) ?? "");
+                e.Handled = true;
+            }
+        }
+
+        // подробный отчёт
+
+        private static string Mb(long bytes) => (bytes / 1024.0 / 1024.0).ToString("0.00");
+
+        private void ShowDetailedReport(int pid, string procName)
+        {
+            var conns = ReadConnections();
+            var rates = _rates();
+
+            // ETW: байты + короткие соединения этого процесса
+            var epBytes = new Dictionary<string, (long sent, long recv)>();
+            if (_endpoints != null)
+            {
+                foreach (var kv in _endpoints())
+                {
+                    if (kv.Key != pid) continue;
+                    foreach (var ep in kv.Value)
+                    {
+                        string remote = $"{ep.RemoteIp}:{ep.RemotePort}";
+                        epBytes[$"{kv.Key}|{ep.Proto}|{remote}"] = (ep.Sent, ep.Recv);
+                        if (!conns.Any(c => c.Pid == pid && c.Proto == ep.Proto && c.Remote == remote))
+                            conns.Add(new Conn { Proto = ep.Proto, Pid = pid, State = "ETW", Local = ep.LocalIp != "" ? $"{ep.LocalIp}:{ep.LocalPort}" : "", Remote = remote, RemoteIp = ep.RemoteIp });
+                    }
+                }
+            }
+
+            var mine = conns.Where(c => c.Pid == pid).ToList();
+            foreach (var c in mine)
+            {
+                if (epBytes.TryGetValue($"{c.Pid}|{c.Proto}|{c.Remote}", out var b)) { c.Sent = b.sent; c.Recv = b.recv; }
+                EnsureLookups(c.RemoteIp);
+            }
+
+            long totalSent = mine.Sum(c => c.Sent);
+            long totalRecv = mine.Sum(c => c.Recv);
+            int active = mine.Count(c => c.State == "Established" || c.State == "ETW");
+            double rate = rates.TryGetValue(pid, out double r) ? r : 0;
+            string path = GetPath(pid);
+
+            // группировка: куда ушло (по адресатам) и по странам
+            var byDest = new Dictionary<string, (long sent, long recv, int count, string country, string isp)>();
+            var byCountry = new Dictionary<string, long>();
+            foreach (var c in mine)
+            {
+                if (c.RemoteIp == "" || IsLocalIp(c.RemoteIp)) continue;
+                string host; lock (_dnsCache) _dnsCache.TryGetValue(c.RemoteIp, out host!);
+                host ??= "";
+                string dest = host != "" ? host : c.RemoteIp;
+                string country = "", isp = "";
+                lock (_geoCache) if (_geoCache.TryGetValue(c.RemoteIp, out var g)) { country = g.Country; isp = g.Isp; }
+
+                byDest.TryGetValue(dest, out var d);
+                byDest[dest] = (d.sent + c.Sent, d.recv + c.Recv, d.count + 1,
+                    country != "" ? country : (d.country ?? ""), isp != "" ? isp : (d.isp ?? ""));
+
+                if (country != "")
+                {
+                    byCountry.TryGetValue(country, out long cb);
+                    byCountry[country] = cb + c.Sent + c.Recv;
+                }
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine("ОТЧЕТ СЕТЕВОЙ АКТИВНОСТИ ");
+            sb.AppendLine($"Дата отчёта:      {DateTime.Now:dd.MM.yyyy HH:mm:ss}");
+            sb.AppendLine($"Процесс:          {procName} (PID {pid})");
+            sb.AppendLine($"Путь:             {(path != "" ? path : "недоступен (системный/защищённый)")}");
+            sb.AppendLine($"Скорость сейчас:  {rate:0.00} МБ/с (суммарно по процессу)");
+            sb.AppendLine();
+            sb.AppendLine($"Всего отправлено: {Mb(totalSent)} МБ  ({totalSent:N0} байт)");
+            sb.AppendLine($"Всего получено:   {Mb(totalRecv)} МБ  ({totalRecv:N0} байт)");
+            sb.AppendLine($"Всего обмена:     {Mb(totalSent + totalRecv)} МБ");
+            sb.AppendLine($"Соединений:       {mine.Count} (активных/недавних: {active})");
+            sb.AppendLine();
+            sb.AppendLine("Примечание: байты ↑/↓ — по данным ETW (окно ~30 с). 0 = счётчика нет");
+            sb.AppendLine("(соединение видно только в таблице сокетов, трафик ещё не шёл).");
+            sb.AppendLine();
+
+            sb.AppendLine("КУДА УШЛО (по адресатам, по объёму)");
+            if (byDest.Count == 0) sb.AppendLine("Внешних адресатов нет.");
+            foreach (var kv in byDest.OrderByDescending(k => k.Value.sent + k.Value.recv))
+            {
+                var d = kv.Value;
+                sb.AppendLine($"● {kv.Key}");
+                sb.AppendLine($"    ↑ {Mb(d.sent)} МБ   ↓ {Mb(d.recv)} МБ   соединений: {d.count}");
+                if (d.country != "" || d.isp != "")
+                    sb.AppendLine($"    {d.country}{(d.isp != "" ? " | " + d.isp : "")}");
+            }
+            sb.AppendLine();
+
+            sb.AppendLine(" ПО СТРАНАМ (весь обмен)");
+            if (byCountry.Count == 0) sb.AppendLine("Данных о странах пока нет (гео ещё грузится или всё локально).");
+            foreach (var kv in byCountry.OrderByDescending(k => k.Value))
+                sb.AppendLine($"{kv.Key,-25} {Mb(kv.Value)} МБ");
+            sb.AppendLine();
+
+            sb.AppendLine(" ВСЕ СОЕДИНЕНИЯ ПРОЦЕССА ");
+            if (mine.Count == 0) sb.AppendLine("Соединений нет.");
+            foreach (var c in mine.OrderBy(c => c.Proto).ThenBy(c => c.Remote))
+            {
+                string host; lock (_dnsCache) _dnsCache.TryGetValue(c.RemoteIp, out host!);
+                host ??= "";
+                string country = "", city = "", isp = "";
+                lock (_geoCache) if (_geoCache.TryGetValue(c.RemoteIp, out var g)) { country = g.Country; city = g.City; isp = g.Isp; }
+
+                sb.AppendLine($"[{c.Proto}] {c.Local}  →  {(c.Remote != "" ? c.Remote : "—")}");
+                sb.AppendLine($"    Состояние: {c.State}   ↑ {Mb(c.Sent)} МБ   ↓ {Mb(c.Recv)} МБ");
+                if (host != "") sb.AppendLine($"    Хост: {host}");
+                if (country != "" || city != "" || isp != "")
+                    sb.AppendLine($"    Гео: {country}{(city != "" ? ", " + city : "")}{(isp != "" ? " | " + isp : "")}");
+                sb.AppendLine();
+            }
+
+            new ReportWindow($"Отчёт — {procName} (PID {pid})", sb.ToString()).Show(this);
+        }
+
+        // окно отчёта (в этом же файле)
+        private sealed class ReportWindow : Form
+        {
+            public ReportWindow(string title, string text)
+            {
+                Text = title;
+                Size = new Size(920, 660);
+                MinimumSize = new Size(600, 400);
+                StartPosition = FormStartPosition.CenterParent;
+
+                var box = new TextBox
+                {
+                    Multiline = true,
+                    ReadOnly = true,
+                    Dock = DockStyle.Fill,
+                    ScrollBars = ScrollBars.Both,
+                    WordWrap = false,
+                    Font = new Font("Consolas", 9.5F),
+                    BackColor = Color.White,
+                    Text = text
+                };
+                box.Select(0, 0);
+
+                var bottom = new FlowLayoutPanel
+                {
+                    Dock = DockStyle.Bottom,
+                    Height = 46,
+                    FlowDirection = FlowDirection.LeftToRight,
+                    Padding = new Padding(8, 8, 8, 4),
+                    BackColor = Color.WhiteSmoke
+                };
+                var btnCopy = new Button { Text = "Копировать всё", Width = 140, Height = 30 };
+                var btnSave = new Button { Text = "Сохранить .txt", Width = 140, Height = 30 };
+                var btnClose = new Button { Text = "Закрыть", Width = 100, Height = 30 };
+                btnCopy.Click += (s, e) => { try { Clipboard.SetText(text); } catch { } };
+                btnSave.Click += (s, e) =>
+                {
+                    using var dlg = new SaveFileDialog
+                    {
+                        Filter = "Текстовый файл|*.txt",
+                        FileName = $"net_report_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
+                    };
+                    if (dlg.ShowDialog() == DialogResult.OK)
+                    {
+                        try { File.WriteAllText(dlg.FileName, text, Encoding.UTF8); }
+                        catch (Exception ex) { MessageBox.Show(ex.Message, "Сохранение", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                    }
+                };
+                btnClose.Click += (s, e) => Close();
+                bottom.Controls.Add(btnCopy);
+                bottom.Controls.Add(btnSave);
+                bottom.Controls.Add(btnClose);
+
+                Controls.Add(box);
+                Controls.Add(bottom);
+            }
+        }
+
+        // сортировка 
 
         private string? _sortCol;
         private bool _sortAsc = true;
@@ -356,7 +620,6 @@ namespace Processarium
             ApplyRows(rows);
         }
 
-        // обновление НА МЕСТЕ по индексу: строки физически остаются, но их содержимое
         // перезаписывается данными из отсортированного списка → грид реально сортируется
         private void ApplyRows(List<(string key, Conn c, string proc, string path, string host, string country, string city, string isp, string latlon, string rate, string site, bool isNew)> rows)
         {

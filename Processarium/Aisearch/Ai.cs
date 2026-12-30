@@ -45,7 +45,7 @@ namespace Processarium
             {
                 try
                 {
-                    // Используем отдельную папку профиля в LocalAppData (необходимо при запуске от администратора)
+                    // Используем отдельную папку профиля в LocalAppData
                     string userDataFolder = Path.Combine(
                         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                         "Processarium",
